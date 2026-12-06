@@ -173,6 +173,8 @@ jobs:
         include:
           - platform: chrome
             build: npm run build:chrome
+          - platform: antigravity
+            build: npm run build:slidev && npx tsx slidev-shell/build-themes.ts && npm run build:antigravity -- --pack
           - platform: edge
             build: npm run build:edge
           - platform: firefox
@@ -214,6 +216,18 @@ jobs:
 
           test -f "$zip_file"
           names="$(unzip -Z1 "$zip_file")"
+          if [[ "${{ matrix.platform }}" == "antigravity" ]]; then
+            for entry in LICENSE README.md assets/logo.svg skills/docu-md/SKILL.md plugin.json mcp_config.json \
+              mcp/server.mjs mcp/cli/documd.js mcp/cli/browser-renderer.js mcp/cli/node_modules/playwright-core/package.json \
+              mcp/webview/app.html mcp/webview/viewer.js mcp/webview/viewer.js.gz \
+              mcp/webview/viewer.css mcp/webview/viewer.css.gz \
+              mcp/webview/mermaid.min.js mcp/webview/mermaid.min.js.gz \
+              mcp/webview/chunk-docx.js mcp/webview/chunk-epub.js mcp/webview/chunk-openapi.js mcp/webview/chunk-slidev.js \
+              mcp/webview/iframe-render.html mcp/webview/slidev-shell-inline.html mcp/webview/slidev-theme-bundles.json; do
+              grep -qxF "$entry" <<< "$names"
+            done
+            exit 0
+          fi
           grep -qxF 'manifest.json' <<< "$names"
           # The Slidev shell is assembled from dist/slidev-shell + dist/themes;
           # the build scripts only warn when those are missing, so assert that
@@ -567,6 +581,7 @@ jobs:
 
           expected="
           chrome-v${version}.zip
+          antigravity-v${version}.zip
           edge-v${version}.zip
           firefox-v${version}.zip
           vscode-v${version}.vsix

@@ -27,6 +27,7 @@
 | `edge-v<version>.zip` | Microsoft Edge | `npm run build:edge` |
 | `firefox-v<version>.zip` | Firefox | `npm run build:firefox` |
 | `vscode-v<version>.vsix` | VS Code / Open VSX | `npm run build:vscode` |
+| `antigravity-v<version>.zip` | Antigravity auxiliary pane and MCP tools | `npm run build:antigravity -- --pack` |
 | `obsidian-v<version>.zip` | Obsidian (bundle) | `npm run build:obsidian` |
 | `main.js`, `manifest.json`, `styles.css` | Obsidian (registry files) | `npm run build:obsidian` |
 | `documd-cli-v<version>.tgz` | HTML CLI (npm tarball) | `npm run build:cli` |
@@ -53,7 +54,7 @@ Some platform builds only warn when a Slidev asset is absent and then ship
 without Slidev support. `release.yml` builds those assets explicitly and asserts
 them in the artifacts:
 
-- `npm run build:vscode` needs `npm run build:slidev` and
+- `npm run build:vscode` and `npm run build:antigravity` need `npm run build:slidev` and
   `npx tsx slidev-shell/build-themes.ts` to have run first.
 - `npm run build:obsidian` reads `dist/vscode/webview/slidev-shell-inline.html`
   and `slidev-theme-bundles.json`, so it needs a VS Code build first.

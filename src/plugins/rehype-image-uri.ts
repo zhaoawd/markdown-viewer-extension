@@ -131,9 +131,13 @@ export default function rehypeImageUri() {
         // If URI rewrite is needed, convert to absolute URI
         if (needsUriRewrite && baseUri) {
           const normalizedSrc = stripLeadingDotSlash(prefixedSrc);
-          const newSrc = `${baseUri}/${normalizedSrc}`;
+          const newSrc = doc?.relativeResourceUrl?.(normalizedSrc) ?? `${baseUri}/${normalizedSrc}`;
           node.properties = node.properties || {};
           node.properties.src = newSrc;
+          if (doc?.relativeResourceUrl) {
+            const filename = normalizedSrc.split(/[?#]/, 1)[0].split('/').pop();
+            if (filename) node.properties['data-source-filename'] = filename;
+          }
         } else if (prefixedSrc !== src) {
           // Just add the ./ prefix if not rewriting to URI
           node.properties = node.properties || {};
