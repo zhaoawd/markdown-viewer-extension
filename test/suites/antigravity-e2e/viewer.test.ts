@@ -70,15 +70,16 @@ function startMcpServer(t: TestContext, env: NodeJS.ProcessEnv) {
 async function browserPage(t: TestContext, viewport = { width: 1200, height: 800 }) {
   const executablePath = process.env.MV_CHROME_EXECUTABLE || process.env.DOCUMD_CHROME_PATH;
   const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' });
-  const page = await browser.newPage({ locale: 'en-US', viewport });
+  const context = await browser.newContext({ locale: 'en-US', viewport });
+  const page = await context.newPage();
   installPageDiagnostics(page, 'antigravity');
   const output = process.env.MV_E2E_ARTIFACT_DIR;
-  if (output) await page.context().tracing.start({ screenshots: true, snapshots: true });
+  if (output) await context.tracing.start({ screenshots: true, snapshots: true });
   t.after(async () => {
     try {
       if (output) {
         await fs.mkdir(output, { recursive: true });
-        await page.context().tracing.stop({ path: path.join(output, t.name.replace(/[^a-z0-9]+/gi, '-') + '.zip') });
+        await context.tracing.stop({ path: path.join(output, t.name.replace(/[^a-z0-9]+/gi, '-') + '.zip') });
       }
     } finally { await browser.close(); }
   });
