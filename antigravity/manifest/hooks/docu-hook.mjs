@@ -1,13 +1,13 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync,
+  chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync,
   readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const WORKSPACE_MAX_ROOTS = 8;
+const WORKSPACE_MAX_ROOTS = 16;
 const MAX_PERSISTED_CONTEXTS = 64;
 const MAX_ACTIVITY_FILES = 64;
 const OPENAPI_SNIFF_BYTES = 4096;
@@ -20,6 +20,55 @@ const SUPPORTED_EXTENSIONS = [
 
 const OPENAPI_YAML_HEADER_RE = /^(?:['"]?openapi['"]?[ \t]*:[ \t]*['"]?3\.\d+(?:\.\d+)*['"]?|['"]?swagger['"]?[ \t]*:[ \t]*['"]?2\.0['"]?)[ \t]*(?:#[^\n]*)?\r?$/m;
 
+const MIGRATE_ENTRIES = [
+  'settings.json',
+  'workspaces.json',
+  'watchDirs.json',
+  'lastActiveDoc.json',
+  'context-secret',
+  'contexts.json',
+  'contexts',
+  'artifact-roots',
+  'mru',
+  'remarks',
+  'remark-drafts',
+  'agent-activity',
+];
+
+function copyMissingTree(src, dest) {
+  let st;
+  try { st = lstatSync(src); } catch { return; }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    mkdirSync(dest, { recursive: true, mode: 0o700 });
+    for (const name of readdirSync(src)) {
+      if (name.startsWith('.')) continue;
+      copyMissingTree(path.join(src, name), path.join(dest, name));
+    }
+    return;
+  }
+  if (!st.isFile() || existsSync(dest)) return;
+  copyFileSync(src, dest);
+  if (process.platform !== 'win32') {
+    try { chmodSync(dest, 0o600); } catch { /* ignore */ }
+  }
+}
+
+function migrateLegacyStateIfNeeded(targetDir, legacyDir) {
+  if (targetDir === legacyDir || !existsSync(legacyDir)) return;
+  const marker = path.join(targetDir, '.migrated-from-legacy');
+  if (existsSync(marker)) return;
+  const alreadyPopulated = existsSync(path.join(targetDir, 'context-secret'))
+    || existsSync(path.join(targetDir, 'settings.json'))
+    || existsSync(path.join(targetDir, 'workspaces.json'));
+  if (!alreadyPopulated) {
+    for (const entry of MIGRATE_ENTRIES) {
+      try { copyMissingTree(path.join(legacyDir, entry), path.join(targetDir, entry)); } catch { /* best-effort */ }
+    }
+  }
+  try { writeFileSync(marker, `${Date.now()}\n`, { mode: 0o600, flag: 'wx' }); } catch { /* ignore */ }
+}
+
 function resolveStateDir() {
   const env = process.env;
   const base = process.platform === 'darwin'
@@ -27,7 +76,12 @@ function resolveStateDir() {
     : process.platform === 'win32'
       ? env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local')
       : env.XDG_STATE_HOME || path.join(homedir(), '.local', 'state');
-  const dir = env.DOCU_MD_STATE_DIR || path.join(base, 'docu-md-antigravity');
+  const legacyDir = path.join(base, 'docu-md-antigravity');
+  const rawPluginData = typeof env.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA.trim() : '';
+  const pluginDataDir = rawPluginData && path.isAbsolute(rawPluginData) && !rawPluginData.includes('${PLUGIN_DATA}')
+    ? path.join(rawPluginData, 'state')
+    : '';
+  const dir = env.DOCU_MD_STATE_DIR || pluginDataDir || legacyDir;
   if (!path.isAbsolute(dir)) return null;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = lstatSync(dir);
@@ -35,6 +89,9 @@ function resolveStateDir() {
   if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
     if (env.DOCU_MD_STATE_DIR) return null;
     chmodSync(dir, 0o700);
+  }
+  if (!env.DOCU_MD_STATE_DIR && pluginDataDir) {
+    migrateLegacyStateIfNeeded(dir, legacyDir);
   }
   return dir;
 }
@@ -148,22 +205,66 @@ function recordArtifactDirectory(stateDir, dir) {
   }
 }
 
+function mergePersistedContext(entry, into) {
+  if (!entry || typeof entry !== 'object') return;
+  if (
+    typeof entry.contextId !== 'string'
+    || !entry.contextId
+    || typeof entry.conversation !== 'string'
+    || !Array.isArray(entry.artifactDirs)
+  ) {
+    return;
+  }
+  const dirs = entry.artifactDirs.filter(d => typeof d === 'string' && d.trim());
+  const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+  const prev = into.get(entry.contextId);
+  if (prev) {
+    if (prev.artifactDirs.length > 0 && dirs.length === 0) return;
+    if (prev.artifactDirs.length === dirs.length && prev.updatedAt >= updatedAt) return;
+  }
+  into.set(entry.contextId, {
+    contextId: entry.contextId,
+    conversation: entry.conversation,
+    artifactDirs: dirs,
+    updatedAt,
+  });
+}
+
+function readAllContexts(stateDir, contextsDir) {
+  const merged = new Map();
+  const stored = readJsonFile(path.join(stateDir, 'contexts.json'), []);
+  if (Array.isArray(stored)) {
+    for (const entry of stored) mergePersistedContext(entry, merged);
+  }
+  if (existsSync(contextsDir)) {
+    try {
+      for (const name of readdirSync(contextsDir)) {
+        if (!/^[a-f0-9]{64}\.json$/i.test(name)) continue;
+        mergePersistedContext(readJsonFile(path.join(contextsDir, name), null), merged);
+      }
+    } catch { /* ignore unreadable dir */ }
+  }
+  return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 function recordContext(stateDir, conversation, explicitDir) {
   if (!conversation && !explicitDir) return;
   if (explicitDir) recordArtifactDirectory(stateDir, explicitDir);
   const secret = readOrCreateSecret(stateDir, 'context-secret');
   const key = conversation ? `conversation:${conversation}` : `directory:${explicitDir}`;
   const contextId = createHmac('sha256', secret).update(key).digest('hex');
-  const stored = readJsonFile(path.join(stateDir, 'contexts.json'), []);
-  const list = Array.isArray(stored) ? stored : [];
+  const contextsDir = path.join(stateDir, 'contexts');
+  const list = readAllContexts(stateDir, contextsDir);
   const existing = list.find(item => item && item.contextId === contextId);
   const artifactDirs = explicitDir
     ? [explicitDir]
     : (Array.isArray(existing?.artifactDirs)
       ? existing.artifactDirs.filter(d => typeof d === 'string' && d.trim())
       : []);
+  const contextFile = path.join(contextsDir, `${contextId}.json`);
   if (
     existing
+    && existsSync(contextFile)
     && existing.conversation === conversation
     && existing.artifactDirs?.length === artifactDirs.length
     && existing.artifactDirs.every((v, i) => v === artifactDirs[i])
@@ -171,11 +272,22 @@ function recordContext(stateDir, conversation, explicitDir) {
   ) {
     return;
   }
+  const record = { contextId, conversation, artifactDirs, updatedAt: Date.now() };
+  mkdirSync(contextsDir, { recursive: true, mode: 0o700 });
+  writeJsonAtomic(contextsDir, `${contextId}.json`, record);
   const next = [
-    { contextId, conversation, artifactDirs, updatedAt: Date.now() },
+    record,
     ...list.filter(item => item && item.contextId !== contextId),
   ].slice(0, MAX_PERSISTED_CONTEXTS);
   writeJsonAtomic(stateDir, 'contexts.json', next);
+  const keep = new Set(next.map(item => `${item.contextId}.json`));
+  try {
+    for (const name of readdirSync(contextsDir)) {
+      if (/^[a-f0-9]{64}\.json$/i.test(name) && !keep.has(name)) {
+        rmSync(path.join(contextsDir, name), { force: true });
+      }
+    }
+  } catch { /* ignore prune errors */ }
 }
 
 function findGitRoot(startDir) {

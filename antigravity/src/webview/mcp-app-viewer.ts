@@ -237,6 +237,84 @@ async function appRpc<T = unknown>(type: string, payload: Record<string, unknown
   return (sc?.data as T);
 }
 
+function decodeBase64Bytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+type ReadDocResponse =
+  | { id: string; rev: string; content: string; chunked?: false }
+  | { id: string; rev: string; chunked: true; data: string; nextOffset: number; size: number };
+
+async function readDocRpc(
+  docId: string,
+  open: boolean,
+  contextId = viewContextId,
+): Promise<{ id: string; rev: string; content: string }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const first = await appRpc<ReadDocResponse>('READ_DOC', { open: open && attempt === 0 }, docId, contextId);
+    if (!first.chunked) return { id: first.id, rev: first.rev, content: first.content };
+    const chunks: string[] = [first.data];
+    let offset = first.nextOffset;
+    const size = first.size;
+    const rev = first.rev;
+    try {
+      while (offset < size) {
+        const next = await appRpc<{ id: string; rev: string; chunked: true; data: string; nextOffset: number; size: number }>(
+          'READ_DOC_CHUNK',
+          { offset, rev },
+          docId,
+          contextId,
+        );
+        if (next.nextOffset <= offset) break;
+        chunks.push(next.data);
+        offset = next.nextOffset;
+      }
+      const content = new TextDecoder('utf-8').decode(decodeBase64Bytes(chunks.join('')));
+      return { id: first.id, rev, content };
+    } catch (error) {
+      if (attempt === 0 && error instanceof Error && error.message.includes('changed while loading')) continue;
+      throw error;
+    }
+  }
+  throw new Error('Failed to load document');
+}
+
+type ReadLocalFileResponse =
+  | string
+  | { __docuChunked: true; data: string; nextOffset: number; size: number; revision: string; binary: boolean };
+
+async function readLocalFileRpc(relPath: string, overrideDocId?: string, binary = false): Promise<string> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const first = await appRpc<ReadLocalFileResponse>('READ_LOCAL_FILE', { path: relPath, binary }, overrideDocId);
+    if (typeof first === 'string') return first;
+    const chunks: string[] = [first.data];
+    let offset = first.nextOffset;
+    const size = first.size;
+    const revision = first.revision;
+    try {
+      while (offset < size) {
+        const next = await appRpc<Exclude<ReadLocalFileResponse, string>>(
+          'READ_LOCAL_FILE',
+          { path: relPath, binary, offset, revision },
+          overrideDocId,
+        );
+        if (typeof next === 'string' || next.nextOffset <= offset) break;
+        chunks.push(next.data);
+        offset = next.nextOffset;
+      }
+      const combinedBase64 = chunks.join('');
+      return binary ? combinedBase64 : new TextDecoder('utf-8').decode(decodeBase64Bytes(combinedBase64));
+    } catch (error) {
+      if (attempt === 0 && error instanceof Error && error.message.includes('changed while loading')) continue;
+      throw error;
+    }
+  }
+  throw new Error('Failed to load local file');
+}
+
 async function saveRemarkChanges(docId: string, changes: RemarkChange[], recoverDrafts = false, contextId = viewContextId): Promise<void> {
   try {
     await appRpc('SAVE_REMARKS', { changes, recoverDrafts }, docId, contextId);
@@ -500,7 +578,7 @@ class McpDocumentService extends BaseDocumentService {
     if (!activeDoc) return Promise.reject(new Error('No backing file path for relative resource'));
     const rel = parseDocuRel(path)?.rel ?? relativeFilePath(path);
     if (options?.binary) return readLocalImage(rel, activeDoc.id);
-    return appRpc<string>('READ_LOCAL_FILE', { path: rel });
+    return readLocalFileRpc(rel);
   }
 }
 
@@ -1542,7 +1620,7 @@ async function openAuxDoc(
   }
   let data: { id: string; rev: string; content: string };
   try {
-    data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId, contextId);
+    data = await readDocRpc(docId, open, contextId);
   } finally {
     if (skeletonTimer !== null) clearTimeout(skeletonTimer);
     skeleton.hidden = true;
@@ -1715,7 +1793,7 @@ async function applyAuxListing(
       const crumb = fileTree?.setActive(target.uri, target.id, true) ?? null;
       renderBreadcrumbs(crumb);
       if (preferDocId || preferDocUri || opts?.checkActiveRev) {
-        const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open: false }, target.id);
+        const data = await readDocRpc(target.id, false);
         activeFilename = target.name;
         activeRev = data.rev;
         updateButtons();
@@ -2107,6 +2185,7 @@ async function start() {
   let bootWorkbench: (WorkbenchRoots & { doc: SwitcherDocument | null }) | undefined;
   try {
     const bootRes = await appRpc<{
+      contextId?: string;
       storage?: Record<string, unknown>;
       assets?: Record<string, string>;
       effectiveTheme?: string;
@@ -2121,6 +2200,9 @@ async function start() {
         theme: bootInitSnapshot.theme,
       } : {}),
     }, '');
+    if (typeof bootRes.contextId === 'string' && bootRes.contextId && bootRes.contextId !== viewContextId) {
+      viewContextId = bootRes.contextId;
+    }
     bootStorage = { ...(bootRes.storage || {}) };
     for (const k of [
       'markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom',
@@ -2296,7 +2378,7 @@ async function start() {
     readBookFile: (summaryId, relPath, binary) => {
       const clean = relativeFilePath(relPath);
       if (binary) return readLocalImage(clean, summaryId);
-      return appRpc<string>('READ_LOCAL_FILE', { path: clean }, summaryId);
+      return readLocalFileRpc(clean, summaryId);
     },
     onNavigateChapter: async (summaryId, relPath) => {
       const hashIdx = relPath.indexOf('#');
@@ -2397,7 +2479,7 @@ async function start() {
     getRawMarkdown: () => panelActions.getRawContent() || activeContent,
     readConfirmedMarkdown: async () => {
       if (!activeDoc) throw new Error('No confirmed document');
-      const snapshot = await appRpc<{ content: string }>('READ_DOC', { open: false }, activeDoc.id);
+      const snapshot = await readDocRpc(activeDoc.id, false);
       return snapshot.content;
     },
     getDocumentUri: () => activeDoc?.uri || activeOpaqueUri || activeFilename,
@@ -2452,11 +2534,18 @@ async function start() {
     translate,
     canUpdateContext: Boolean(caps?.updateModelContext),
     canSendMessage: Boolean(caps?.message),
-    onAttachContext: async text => {
-      await app.updateModelContext({ content: [{ type: 'text', text }] });
+    onAttachContext: async (text, meta) => {
+      const label = meta?.label || `docu.md: ${activeFilename || activeDoc?.name || 'review'}`;
+      await app.updateModelContext({
+        content: [{ type: 'text', text, _meta: { 'com.google.antigravity/ui': { label } } }],
+      });
     },
-    onSendMessage: async text => {
-      const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+    onSendMessage: async (text, opts) => {
+      const res = await app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text }],
+        ...(opts?.target === 'new' ? { _meta: { 'com.google.antigravity/message': { target: 'new' } } } : {}),
+      });
       if (res?.isError) throw new Error('The host declined the message.');
     },
     onModeChange: active => {
@@ -2630,7 +2719,11 @@ async function start() {
       onSendToAgent: caps?.updateModelContext ? (file => {
         const ref = file.uri;
         void app.updateModelContext({
-          content: [{ type: 'text', text: `User referenced ${ref} in docu.md.` }],
+          content: [{
+            type: 'text',
+            text: `User referenced ${ref} in docu.md.`,
+            _meta: { 'com.google.antigravity/ui': { label: `docu.md: ${file.name}` } },
+          }],
         }).then(() => {
           showStatusText(`Attached to next message: ${file.name}`, true, 5000);
         }).catch(report);
@@ -2718,6 +2811,7 @@ async function start() {
             rev: string | null;
             listChanged: boolean;
             expired?: boolean;
+            contextId?: string;
             changedRoots?: string[];
             modifiedUris?: string[];
             agentUpdatedDoc?: AgentUpdatedDoc | null;
@@ -2727,6 +2821,19 @@ async function start() {
             doc?.id || '',
           );
           if (document.hidden || contextId !== viewContextId) return;
+          if (typeof change.contextId === 'string' && change.contextId && change.contextId !== viewContextId) {
+            const nextContext = change.contextId;
+            await enqueue(async () => {
+              if (contextId !== viewContextId) return;
+              viewContextId = nextContext;
+              watchId = '';
+              lastAgentAt = 0;
+              hideAgentToast();
+              clearInactiveDrafts();
+              await refreshAuxList(undefined, activeDoc?.uri);
+            });
+            return;
+          }
           if (change.modifiedUris?.length) {
             fileTree?.markModifiedUris(change.modifiedUris);
           }
@@ -2986,8 +3093,12 @@ async function start() {
     const text = excerpt
       ? `User is reviewing ${ref} in docu.md.\n\nSelected excerpt:\n> ${excerpt.replace(/\n/g, '\n> ')}`
       : `User is reviewing ${ref} in docu.md.`;
+    const docLabel = activeFilename || activeDoc?.name || 'document';
+    const hashIdx = ref.indexOf('#');
+    const headingSuffix = hashIdx >= 0 ? ` ${ref.slice(hashIdx)}` : '';
+    const pillLabel = `docu.md: ${docLabel}${headingSuffix}${excerpt ? ' (excerpt)' : ''}`;
     void app.updateModelContext({
-      content: [{ type: 'text', text }],
+      content: [{ type: 'text', text, _meta: { 'com.google.antigravity/ui': { label: pillLabel } } }],
     }).then(() => {
       showStatusText(`Attached to next message: ${ref}`, true, 5000);
     }).catch(report);
@@ -3008,6 +3119,7 @@ async function start() {
     const askForm = element<HTMLFormElement>('ask-form');
     const askInput = element<HTMLInputElement>('ask-input');
     const submit = element<HTMLButtonElement>('ask-submit');
+    const submitNew = element<HTMLButtonElement>('ask-submit-new');
     let askExcerpt = '';
     askBtn.hidden = false;
     moreAskBtn.hidden = false;
@@ -3019,26 +3131,39 @@ async function start() {
       askInput.placeholder = `Ask Agent about ${activeDocumentReference()}…`;
       askInput.focus();
     };
+    const sendAsk = (target: 'current' | 'new') => {
+      const prompt = askInput.value.trim();
+      if (!prompt || submit.disabled) return;
+      const ref = activeDocumentReference();
+      const excerptBlock = askExcerpt ? `\nSelected excerpt:\n> ${askExcerpt.replace(/\n/g, '\n> ')}\n` : '\n';
+      submit.disabled = true;
+      submitNew.disabled = true;
+      void app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: `[docu.md: ${ref}]${excerptBlock}${prompt}` }],
+        ...(target === 'new' ? { _meta: { 'com.google.antigravity/message': { target: 'new' } } } : {}),
+      }).then(result => {
+        if (result.isError) throw new Error('The host declined the message.');
+        if (askInput.value.trim() === prompt) closeAsk();
+        showStatusText(
+          target === 'new' ? 'Sent to new Agent conversation.' : 'Sent to Agent conversation.',
+          true,
+          5000,
+        );
+      }).catch(report).finally(() => {
+        submit.disabled = false;
+        submitNew.disabled = false;
+      });
+    };
     askBtn.onclick = openAsk;
     moreAskBtn.onclick = openAsk;
     element('ask-cancel').onclick = closeAsk;
     askInput.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); closeAsk(); } });
     askForm.onsubmit = event => {
       event.preventDefault();
-      const prompt = askInput.value.trim();
-      if (!prompt || submit.disabled) return;
-      const ref = activeDocumentReference();
-      const excerptBlock = askExcerpt ? `\nSelected excerpt:\n> ${askExcerpt.replace(/\n/g, '\n> ')}\n` : '\n';
-      submit.disabled = true;
-      void app.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: `[docu.md: ${ref}]${excerptBlock}${prompt}` }],
-      }).then(result => {
-        if (result.isError) throw new Error('The host declined the message.');
-        if (askInput.value.trim() === prompt) closeAsk();
-        showStatusText('Sent to Agent conversation.', true, 5000);
-      }).catch(report).finally(() => { submit.disabled = false; });
+      sendAsk('current');
     };
+    submitNew.onclick = () => sendAsk('new');
   }
 
   // Layout width controls (toolbar cycle + overflow explicit pills).

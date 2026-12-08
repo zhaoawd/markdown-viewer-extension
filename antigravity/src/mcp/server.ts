@@ -1,7 +1,7 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
 import { absolute, confined, documentPath, exportFormats, checkFormat, InputError } from '../shared/path-guard';
 import {
@@ -18,7 +18,7 @@ import {
   readLocalImageChunk, removeWatchDir, revealExport, saveDocumentRemarks,
   saveViewerSetting, searchContent, storageGet, storageRemove, storageSet,
 } from '../shared/viewer-ops';
-import { documentRevision, lookup, register, snapshot } from '../shared/doc-registry';
+import { documentRevision, lookup, register, snapshot, snapshotChunk } from '../shared/doc-registry';
 import { fetchRemoteImageChunk } from '../shared/remote-image';
 import { readAppHtml, readStaticAsset, readStaticAssetChunk } from './asset-store';
 import { closeDiagramWorker, renderDiagramOnServer } from './diagram-worker';
@@ -276,34 +276,92 @@ async function listRootTreeRpc(
   };
 }
 
-function hydrateContexts() {
+const contextsDir = join(stateDir, 'contexts');
+
+function mergePersistedContext(entry: unknown, into: Map<string, PersistedContext>) {
+  if (!entry || typeof entry !== 'object') return;
+  const raw = entry as Partial<PersistedContext>;
+  if (
+    typeof raw.contextId !== 'string'
+    || !raw.contextId
+    || typeof raw.conversation !== 'string'
+    || !Array.isArray(raw.artifactDirs)
+  ) {
+    return;
+  }
+  const dirs = raw.artifactDirs.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
+  const prev = into.get(raw.contextId);
+  if (prev) {
+    if (prev.artifactDirs.length > 0 && dirs.length === 0) return;
+    if (prev.artifactDirs.length === dirs.length && prev.updatedAt >= updatedAt) return;
+  }
+  into.set(raw.contextId, {
+    contextId: raw.contextId,
+    conversation: raw.conversation,
+    artifactDirs: dirs,
+    updatedAt,
+  });
+}
+
+function readAllPersistedContexts(): PersistedContext[] {
+  const merged = new Map<string, PersistedContext>();
   const stored = readState<PersistedContext[]>('contexts', []);
-  if (!Array.isArray(stored)) return;
-  for (const entry of stored) {
-    if (
-      entry
-      && typeof entry.contextId === 'string'
-      && typeof entry.conversation === 'string'
-      && Array.isArray(entry.artifactDirs)
-    ) {
-      const dirs = entry.artifactDirs.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
-      for (const dir of dirs) recordArtifactDirectory(dir);
-      const existing = contexts.get(entry.contextId);
-      if (existing && existing.artifactDirs.length > 0 && dirs.length === 0) continue;
-      contexts.set(entry.contextId, {
-        contextId: entry.contextId,
-        conversation: entry.conversation,
-        artifactDirs: dirs,
-      });
-    }
+  if (Array.isArray(stored)) {
+    for (const entry of stored) mergePersistedContext(entry, merged);
+  }
+  if (existsSync(contextsDir)) {
+    try {
+      for (const name of readdirSync(contextsDir)) {
+        if (!/^[a-f0-9]{64}\.json$/i.test(name)) continue;
+        try {
+          mergePersistedContext(JSON.parse(readFileSync(join(contextsDir, name), 'utf8')), merged);
+        } catch { /* ignore corrupted entry */ }
+      }
+    } catch { /* ignore unreadable dir */ }
+  }
+  return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function hydrateContexts() {
+  for (const entry of readAllPersistedContexts()) {
+    for (const dir of entry.artifactDirs) recordArtifactDirectory(dir);
+    const existing = contexts.get(entry.contextId);
+    if (existing && existing.artifactDirs.length > 0 && entry.artifactDirs.length === 0) continue;
+    contexts.set(entry.contextId, {
+      contextId: entry.contextId,
+      conversation: entry.conversation,
+      artifactDirs: entry.artifactDirs,
+    });
   }
 }
 
 function persistContext(context: SessionContext) {
-  const stored = readState<PersistedContext[]>('contexts', []);
-  const list = Array.isArray(stored) ? stored.filter(item => item && item.contextId !== context.contextId) : [];
-  list.unshift({ ...context, updatedAt: Date.now() });
-  writeState('contexts', list.slice(0, MAX_PERSISTED_CONTEXTS));
+  const now = Date.now();
+  const record: PersistedContext = { ...context, updatedAt: now };
+  if (/^[a-f0-9]{64}$/i.test(context.contextId)) {
+    mkdirSync(contextsDir, { recursive: true, mode: 0o700 });
+    const temp = join(contextsDir, `.${randomUUID()}.tmp`);
+    try {
+      writeFileSync(temp, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
+      renameSync(temp, join(contextsDir, `${context.contextId}.json`));
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  }
+  const all = readAllPersistedContexts();
+  const list = [record, ...all.filter(item => item.contextId !== context.contextId)].slice(0, MAX_PERSISTED_CONTEXTS);
+  writeState('contexts', list);
+  if (existsSync(contextsDir)) {
+    const keep = new Set(list.map(item => `${item.contextId}.json`));
+    try {
+      for (const name of readdirSync(contextsDir)) {
+        if (/^[a-f0-9]{64}\.json$/i.test(name) && !keep.has(name)) {
+          rmSync(join(contextsDir, name), { force: true });
+        }
+      }
+    } catch { /* ignore prune errors */ }
+  }
 }
 
 hydrateContexts();
@@ -436,7 +494,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
           throw error;
         }
       }
-      data = { storage: storageData, assets, effectiveTheme, workbench };
+      data = { contextId: ctx.contextId, storage: storageData, assets, effectiveTheme, workbench };
       break;
     }
     case 'LIST_ROOTS': {
@@ -445,7 +503,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
         : undefined;
       watch?.observeAgentActivity(agentActivityDir, agentActivityFilename(ctx));
       const rootInfo = await listTreeRoots(ctx, watch?.observe);
-      data = { ...rootInfo, watchId: watch?.id, agentActivityAt: readAgentActivity(ctx)?.at ?? 0 };
+      data = { ...rootInfo, contextId: ctx.contextId, watchId: watch?.id, agentActivityAt: readAgentActivity(ctx)?.at ?? 0 };
       break;
     }
     case 'LIST_TREE': {
@@ -498,7 +556,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       if (explicitLastAgentAt === undefined && watch && agentUpdatedDoc) {
         watchAgentBaseline.set(watch, agentUpdatedDoc.at);
       }
-      data = { ...waitRes, agentUpdatedDoc };
+      data = { ...waitRes, contextId: ctx.contextId, agentUpdatedDoc };
       break;
     }
     case 'SEARCH_CONTENT': {
@@ -543,6 +601,12 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
         recordActiveDoc(ctx, file);
       }
       data = { id, ...snap };
+      break;
+    }
+    case 'READ_DOC_CHUNK': {
+      if (!id) throw new InputError('Missing document ID');
+      lookupForContext(id, ctx);
+      data = { id, ...snapshotChunk(id, p.offset, p.rev) };
       break;
     }
     case 'CHECK_REV': {
@@ -628,7 +692,10 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'READ_LOCAL_FILE': {
       if (!id) throw new InputError('No backing file path for relative resource', 400);
-      data = readConfinedLocalFile(lookupForContext(id, ctx), p.path, ctx, p.binary);
+      data = await readConfinedLocalFile(lookupForContext(id, ctx), p.path, ctx, p.binary, {
+        offset: p.offset,
+        revision: p.revision,
+      });
       break;
     }
     case 'DOWNLOAD_FILE':
@@ -649,6 +716,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
   return {
     content: [{ type: 'text', text: 'ok' }],
     structuredContent: { data },
+    _meta: { 'docu-md/contextId': ctx.contextId },
   };
 }
 

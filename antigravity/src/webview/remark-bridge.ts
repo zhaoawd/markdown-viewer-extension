@@ -40,8 +40,8 @@ export interface AntigravityRemarkBridgeOptions {
   translate: (key: string, substitutions?: string | string[]) => string;
   canUpdateContext: boolean;
   canSendMessage: boolean;
-  onAttachContext?: (text: string) => Promise<void>;
-  onSendMessage?: (text: string) => Promise<void>;
+  onAttachContext?: (text: string, meta?: { label?: string; count?: number }) => Promise<void>;
+  onSendMessage?: (text: string, opts?: { target?: 'current' | 'new' }) => Promise<void>;
   onModeChange?: (active: boolean) => void;
   onCountChange?: (count: number) => void;
   onStatus?: (message: string, persist?: boolean) => void;
@@ -589,32 +589,42 @@ export function createAntigravityRemarkBridge(
 
   if (options.canSendMessage && options.onSendMessage) {
     const sendHandler = options.onSendMessage;
+    const handleSend = async (annotations: AnnotatedWithOrphan[], target: 'current' | 'new') => {
+      const { prompt, staleCount, unconfirmed } = await prepareReview(annotations);
+      void flushPendingWrites();
+      if (!prompt) return;
+      try {
+        await sendHandler(prompt, { target });
+        const noun = annotations.length === 1 ? 'remark' : 'remarks';
+        const dest = target === 'new' ? 'new Agent conversation' : 'Agent';
+        if (unconfirmed) {
+          options.onStatus?.(`Sent ${annotations.length} ${noun} to ${dest} (local file path unconfirmed; sent without file:// anchors).`);
+        } else if (staleCount > 0) {
+          const staleNoun = staleCount === 1 ? 'remark' : 'remarks';
+          options.onStatus?.(`Sent ${annotations.length} ${noun} to ${dest} (${staleCount} ${staleNoun} without verified line anchors).`);
+        } else {
+          options.onStatus?.(`Sent ${annotations.length} ${noun} to ${dest}.`);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        options.onStatus?.(`Failed to send review to Agent: ${msg}`);
+      }
+    };
     customFooterActions.push({
       id: 'send-review',
       label: 'Send Review to Agent',
       title: 'Send all remarks with source line anchors to the Agent conversation',
       iconSvg: ACTION_ICONS.send,
       primary: true,
-      onClick: async (annotations) => {
-        const { prompt, staleCount, unconfirmed } = await prepareReview(annotations);
-        void flushPendingWrites();
-        if (!prompt) return;
-        try {
-          await sendHandler(prompt);
-          const noun = annotations.length === 1 ? 'remark' : 'remarks';
-          if (unconfirmed) {
-            options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent (local file path unconfirmed; sent without file:// anchors).`);
-          } else if (staleCount > 0) {
-            const staleNoun = staleCount === 1 ? 'remark' : 'remarks';
-            options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent (${staleCount} ${staleNoun} without verified line anchors).`);
-          } else {
-            options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent.`);
-          }
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          options.onStatus?.(`Failed to send review to Agent: ${msg}`);
-        }
-      },
+      onClick: annotations => handleSend(annotations, 'current'),
+    });
+    customFooterActions.push({
+      id: 'send-review-new',
+      label: 'Send to New Chat',
+      title: 'Send all remarks to a new background conversation in this project',
+      iconSvg: ACTION_ICONS.send,
+      primary: false,
+      onClick: annotations => handleSend(annotations, 'new'),
     });
   }
 
@@ -631,8 +641,12 @@ export function createAntigravityRemarkBridge(
         void flushPendingWrites();
         if (!prompt) return;
         try {
-          await attachHandler(prompt);
           const noun = annotations.length === 1 ? 'remark' : 'remarks';
+          const docName = safeFilenameOnly(options.getDocumentName());
+          await attachHandler(prompt, {
+            label: `docu.md: ${docName} (${annotations.length} ${noun})`,
+            count: annotations.length,
+          });
           if (unconfirmed) {
             options.onStatus?.(`Attached ${annotations.length} ${noun} to next message (local file path unconfirmed; omitted file:// anchors).`);
           } else if (staleCount > 0) {

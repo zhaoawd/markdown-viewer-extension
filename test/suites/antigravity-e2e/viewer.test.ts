@@ -502,7 +502,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     inFlight++;
     peakCalls = Math.max(peakCalls, inFlight);
     try {
-      if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit (max 4)' }] };
+      if (inFlight > 24) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit (max 24)' }] };
       const result = (await server.send('tools/call', { name, arguments: args })).result;
       const call = args as { type: string; docId: string; payload: Record<string, unknown> };
       if (call.type === 'EXPORT_PDF') pdfTheme = call.payload.theme;
@@ -544,7 +544,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   const largeSrc = await frame.locator('img[alt="Large"]').getAttribute('src');
   assert.ok(Buffer.from(largeSrc!.split(',')[1], 'base64').equals(bmp), 'all image chunks reassemble in order');
   assert.deepEqual(openedDocuments, [previewResult.structuredContent.doc.id]);
-  assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls} (Antigravity host limit is 4)`);
+  assert.ok(peakCalls <= 16, `peak simultaneous tools/call was ${peakCalls} (client semaphore limit is 16 within 24-call host cap)`);
   assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
 
   // Temporary preview theme ('academic') must NOT overwrite persisted settings.json default!
@@ -590,7 +590,29 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   await waitFor(appFrame, `() => document.querySelector('#status')?.textContent?.includes('Sent')`, 5000);
   assert.equal(await frame.locator('#ask-form').isHidden(), true);
   assert.ok(hostEvents.some(e => e.method === 'ui/update-model-context'));
+  const citeEvent = hostEvents.find(e => e.method === 'ui/update-model-context')?.params as {
+    content?: Array<{ type?: string; text?: string; _meta?: Record<string, unknown> }>;
+  } | undefined;
+  assert.match(
+    String((citeEvent?.content?.[0]?._meta?.['com.google.antigravity/ui'] as { label?: string } | undefined)?.label || ''),
+    /^docu\.md:/,
+    'updateModelContext pill must include com.google.antigravity/ui label',
+  );
   assert.ok(hostEvents.some(e => e.method === 'ui/message'));
+
+  // Test Antigravity 2.39.0 background new-chat sending via #ask-submit-new.
+  await frame.locator('#ask').click();
+  await frame.locator('#ask-input').fill('Review in a fresh background chat');
+  await frame.locator('#ask-submit-new').click();
+  await waitFor(appFrame, `() => document.querySelector('#status')?.textContent?.includes('Sent to new Agent conversation')`, 5000);
+  const newChatEvent = [...hostEvents].reverse().find(e => e.method === 'ui/message')?.params as {
+    _meta?: Record<string, unknown>;
+  } | undefined;
+  assert.deepEqual(
+    newChatEvent?._meta?.['com.google.antigravity/message'],
+    { target: 'new' },
+    'New Chat submit must pass com.google.antigravity/message target: new',
+  );
 
   // Keep the same iframe and reconnect its RPC transport to a new process.
   const oldServer = server;

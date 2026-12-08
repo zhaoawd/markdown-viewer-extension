@@ -129,13 +129,60 @@ function visibleAsset(source: string, relPath: unknown, ctx: DiscoverOptions): s
   return file;
 }
 
-export function readConfinedLocalFile(sourceFile: string, relPath: unknown, ctx: DiscoverOptions, binary?: unknown) {
-  const file = visibleAsset(sourceFile, relPath, ctx);
-  return readFileSync(file, binary ? 'base64' : 'utf8');
-}
-
+const LOCAL_FILE_INLINE_MAX_BYTES = 512 * 1024;
 // All non-final pieces contain complete Base64 triples and can be joined directly.
 const IMAGE_CHUNK_BYTES = 360 * 1024;
+
+export async function readConfinedLocalFile(
+  sourceFile: string,
+  relPath: unknown,
+  ctx: DiscoverOptions,
+  binary?: unknown,
+  chunkOpts?: { offset?: unknown; revision?: unknown },
+) {
+  const filePath = visibleAsset(sourceFile, relPath, ctx);
+  const offset = chunkOpts?.offset;
+  if (offset === undefined) {
+    const info = statSync(filePath);
+    if (info.size <= LOCAL_FILE_INLINE_MAX_BYTES) {
+      return readFileSync(filePath, binary ? 'base64' : 'utf8');
+    }
+  }
+  const resolvedOffset = offset ?? 0;
+  if (typeof resolvedOffset !== 'number' || !Number.isSafeInteger(resolvedOffset) || resolvedOffset < 0) {
+    throw new InputError('Invalid file offset');
+  }
+  const handle = await open(filePath, 'r');
+  try {
+    const st = await handle.stat({ bigint: true });
+    const revision = [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':');
+    if (resolvedOffset > st.size || (resolvedOffset > 0 && chunkOpts?.revision !== revision)) {
+      throw new InputError('File changed while loading', 409);
+    }
+    const size = Number(st.size);
+    const buffer = Buffer.allocUnsafe(Math.min(IMAGE_CHUNK_BYTES, Math.max(0, size - resolvedOffset)));
+    let received = 0;
+    while (received < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, received, buffer.length - received, resolvedOffset + received);
+      if (!bytesRead) throw new InputError('File changed while loading', 409);
+      received += bytesRead;
+    }
+    const after = await handle.stat({ bigint: true });
+    if (st.ctimeNs !== after.ctimeNs || st.size !== after.size) {
+      throw new InputError('File changed while loading', 409);
+    }
+    return {
+      __docuChunked: true as const,
+      data: buffer.toString('base64'),
+      nextOffset: resolvedOffset + received,
+      size,
+      revision,
+      binary: Boolean(binary),
+    };
+  } finally {
+    await handle.close();
+  }
+}
 
 export async function readLocalImageChunk(source: string, p: Params, ctx: DiscoverOptions) {
   const offset = p.offset ?? 0;

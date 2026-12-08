@@ -122,10 +122,10 @@ function applyContextBasic(ctx: McpUiHostContext | undefined) {
 
 const app = new App({ name: `docu-md-${MODE}`, version: '1.0.0' }, {}, { autoResize: true });
 
-// Antigravity hosts enforce at most 4 simultaneous tools/call requests per view.
-// Reserve at most 1 slot for background WAIT_FOR_CHANGE long-poll ('watch') so
-// foreground actions always have 3 guaranteed slots (and can use the 4th when idle).
-const MAX_TOTAL_CONCURRENT_RPCS = 4;
+// Antigravity 2.39.0+ enforces up to 24 simultaneous tools/call requests per app.
+// Keep a bounded 16-slot client semaphore (15 foreground + 1 background watch)
+// for fast cold-start chunk/image parallelism while staying safely below the host cap.
+const MAX_TOTAL_CONCURRENT_RPCS = 16;
 const MAX_WATCH_CONCURRENT_RPCS = 1;
 let activeTotalRpcs = 0;
 let activeWatchRpcs = 0;

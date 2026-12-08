@@ -1,14 +1,68 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
+
+const MIGRATE_ENTRIES = [
+  'settings.json',
+  'workspaces.json',
+  'watchDirs.json',
+  'lastActiveDoc.json',
+  'context-secret',
+  'contexts.json',
+  'contexts',
+  'artifact-roots',
+  'mru',
+  'remarks',
+  'remark-drafts',
+  'agent-activity',
+];
+
+function copyMissingTree(src: string, dest: string) {
+  let st;
+  try { st = lstatSync(src); } catch { return; }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    mkdirSync(dest, { recursive: true, mode: 0o700 });
+    for (const name of readdirSync(src)) {
+      if (name.startsWith('.')) continue;
+      copyMissingTree(path.join(src, name), path.join(dest, name));
+    }
+    return;
+  }
+  if (!st.isFile() || existsSync(dest)) return;
+  copyFileSync(src, dest);
+  if (process.platform !== 'win32') {
+    try { chmodSync(dest, 0o600); } catch { /* ignore */ }
+  }
+}
+
+function migrateLegacyStateIfNeeded(targetDir: string, legacyDir: string) {
+  if (targetDir === legacyDir || !existsSync(legacyDir)) return;
+  const marker = path.join(targetDir, '.migrated-from-legacy');
+  if (existsSync(marker)) return;
+  const alreadyPopulated = existsSync(path.join(targetDir, 'context-secret'))
+    || existsSync(path.join(targetDir, 'settings.json'))
+    || existsSync(path.join(targetDir, 'workspaces.json'));
+  if (!alreadyPopulated) {
+    for (const entry of MIGRATE_ENTRIES) {
+      try { copyMissingTree(path.join(legacyDir, entry), path.join(targetDir, entry)); } catch { /* best-effort */ }
+    }
+  }
+  try { writeFileSync(marker, `${Date.now()}\n`, { mode: 0o600, flag: 'wx' }); } catch { /* ignore */ }
+}
 
 function stateDirectory() {
   const env = process.env;
   const base = process.platform === 'darwin' ? path.join(homedir(), 'Library', 'Application Support')
     : process.platform === 'win32' ? env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local')
     : env.XDG_STATE_HOME || path.join(homedir(), '.local', 'state');
-  const dir = env.DOCU_MD_STATE_DIR || path.join(base, 'docu-md-antigravity');
+  const legacyDir = path.join(base, 'docu-md-antigravity');
+  const rawPluginData = typeof env.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA.trim() : '';
+  const pluginDataDir = rawPluginData && path.isAbsolute(rawPluginData) && !rawPluginData.includes('${PLUGIN_DATA}')
+    ? path.join(rawPluginData, 'state')
+    : '';
+  const dir = env.DOCU_MD_STATE_DIR || pluginDataDir || legacyDir;
   if (!path.isAbsolute(dir)) throw new Error('State directory must be absolute');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = lstatSync(dir);
@@ -16,6 +70,9 @@ function stateDirectory() {
   if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o700) {
     if (env.DOCU_MD_STATE_DIR) throw new Error('DOCU_MD_STATE_DIR requires a private directory (0700)');
     chmodSync(dir, 0o700);
+  }
+  if (!env.DOCU_MD_STATE_DIR && pluginDataDir) {
+    migrateLegacyStateIfNeeded(dir, legacyDir);
   }
   return dir;
 }

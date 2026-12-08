@@ -12,6 +12,7 @@ body.mv-panel {
   --color-bg-surface:var(--color-background-primary,Canvas);
   --color-text-primary:var(--color-text-primary-host,CanvasText);
   --color-border:var(--color-border-primary,GrayText);
+  --color-theme-accent:var(--color-ring-primary,var(--color-text-info,#2563eb));
   --vscode-dropdown-background:var(--color-bg-surface);
   --vscode-editorWidget-background:var(--color-bg-surface);
   --vscode-input-background:var(--color-bg-surface);
@@ -28,6 +29,7 @@ html[data-theme="dark"] body.mv-panel {
   --color-bg-surface:var(--color-background-primary,#1e1e1e);
   --color-text-primary:var(--color-text-primary-host,#e6edf3);
   --color-border:var(--color-border-primary,#3c3c3c);
+  --color-theme-accent:var(--color-ring-primary,var(--color-text-info,#3b82f6));
 }
 #context {
   position:relative; display:flex; align-items:center; gap:4px; min-height:36px; padding:0 8px; flex:none;
@@ -568,6 +570,7 @@ body.mv-panel .vscode-search-panel { top:37px !important; }
     <form id="ask-form" hidden>
       <input id="ask-input" required placeholder="Ask Agent about this section…">
       <button id="ask-submit" type="submit">Send</button>
+      <button id="ask-submit-new" type="button" title="Start a new background conversation in this project">New Chat</button>
       <button id="ask-cancel" type="button" data-i18n="close"></button>
     </form>
     <div id="upgrade-picker" hidden></div>

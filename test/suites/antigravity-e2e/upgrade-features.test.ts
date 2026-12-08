@@ -17,7 +17,8 @@ import { evalJs, installPageDiagnostics, waitFor } from '../../helpers/page-driv
 
 const plugin = path.resolve('dist/antigravity');
 const mcp = path.join(plugin, 'mcp/server.mjs');
-const HOST_MAX_CONCURRENT_TOOLS = 4;
+const HOST_MAX_CONCURRENT_TOOLS = 24;
+const CLIENT_MAX_CONCURRENT_TOOLS = 16;
 const uiInit = {
   protocolVersion: '2025-11-25',
   capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
@@ -282,7 +283,10 @@ test('packaging: hooks, rules, skills, OpenAPI file-viewer guard, and mobile HTM
     };
   };
   assert.equal(hooksJson['docu-md-sync'].SessionStart[0].command, 'node ./hooks/docu-hook.mjs');
-  assert.equal(hooksJson['docu-md-sync'].PostToolUse[0].matcher, 'write_file|edit_file');
+  assert.equal(
+    hooksJson['docu-md-sync'].PostToolUse[0].matcher,
+    'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content',
+  );
   assert.equal(hooksJson['docu-md-sync'].PostToolUse[0].hooks[0].command, 'node ./hooks/docu-hook.mjs');
 
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-pkg-check-')));
@@ -348,7 +352,7 @@ test('P1: Hard 4-RPC concurrency gate handles 6 roots, 8 local images, and activ
   }).contents[0].text;
 
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onBeforeCall: async (_name, args) => {
       if (args.type === 'LIST_TREE' || args.type === 'READ_LOCAL_IMAGE_CHUNK') {
         await new Promise(r => setTimeout(r, 25));
@@ -384,9 +388,9 @@ test('P1: Hard 4-RPC concurrency gate handles 6 roots, 8 local images, and activ
   assert.ok(bounded.getStats().callLog.some(c => c.type === 'WAIT_FOR_CHANGE'), 'WAIT_FOR_CHANGE should be active');
 
   const stats = bounded.getStats();
-  t.diagnostic(`4-RPC stress test: peakInFlight=${stats.peakInFlight}, concurrencyErrors=${stats.concurrencyErrors}`);
+  t.diagnostic(`16-RPC stress test: peakInFlight=${stats.peakInFlight}, concurrencyErrors=${stats.concurrencyErrors}`);
   assert.equal(stats.concurrencyErrors, 0, `Observed ${stats.concurrencyErrors} concurrency violations!`);
-  assert.ok(stats.peakInFlight <= 4, `peakInFlight (${stats.peakInFlight}) exceeded hard host limit 4`);
+  assert.ok(stats.peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS, `peakInFlight (${stats.peakInFlight}) exceeded client cap ${CLIENT_MAX_CONCURRENT_TOOLS}`);
   assert.ok(stats.peakInFlight >= 2, `Expected concurrent requests (peakInFlight=${stats.peakInFlight})`);
 
   await page.close();
@@ -471,7 +475,7 @@ test('Phase 0 + P1: Opaque contextId race fix, Two-Tier Trust Model (#opaque-con
   const saveExportCalls: Array<{ docId: string; path?: string }> = [];
   const matchOpaqueCalls: Array<{ contextId: string; at: number }> = [];
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onAfterCall: (_name, args, result) => {
       if (args.type === 'MATCH_OPAQUE_FILE') {
         matchOpaqueCalls.push({ contextId: String(args.contextId || ''), at: Date.now() });
@@ -743,7 +747,7 @@ test('Phase 0 + P1: Opaque contextId race fix, Two-Tier Trust Model (#opaque-con
   assert.equal(foreignMatch.structuredContent.data.matches.length, 0, 'Other sessions must not match private Artifacts');
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -934,7 +938,7 @@ test('Phase 0 + P1/P2: Per-conversation hooks, ~ expansion, Smart Agent Follow, 
     _meta: conv1Meta,
   })).result;
 
-  const bounded = createBoundedMcpCaller(server, { maxInFlight: 4 });
+  const bounded = createBoundedMcpCaller(server, { maxInFlight: HOST_MAX_CONCURRENT_TOOLS });
   const page = await browserPage(t, { width: 480, height: 800 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
@@ -1079,7 +1083,7 @@ test('Phase 0 + P1/P2: Per-conversation hooks, ~ expansion, Smart Agent Follow, 
   );
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -1153,7 +1157,7 @@ test('Phase 0 + P2: OpenAPI .yaml & .openapi.json Redoc rendering, tree filterin
   const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
     contents: Array<{ text: string }>;
   }).contents[0].text;
-  const bounded = createBoundedMcpCaller(server, { maxInFlight: 4 });
+  const bounded = createBoundedMcpCaller(server, { maxInFlight: HOST_MAX_CONCURRENT_TOOLS });
   const page = await browserPage(t, { width: 1200, height: 800 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
@@ -1239,7 +1243,7 @@ test('Phase 0 + P2: OpenAPI .yaml & .openapi.json Redoc rendering, tree filterin
   assert.equal(saveBySetting.structuredContent.data.path, path.join(workspace, 'notes (2).html'));
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -1386,7 +1390,7 @@ test('Phase 1 + P2: Chrome-Parity Reading UX and Git SEARCH_CONTENT (>100 lines,
   const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
     contents: Array<{ text: string }>;
   }).contents[0].text;
-  const bounded = createBoundedMcpCaller(server, { maxInFlight: 4 });
+  const bounded = createBoundedMcpCaller(server, { maxInFlight: HOST_MAX_CONCURRENT_TOOLS });
   const page = await browserPage(t, { width: 1280, height: 820 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
@@ -1520,7 +1524,7 @@ test('Phase 1 + P2: Chrome-Parity Reading UX and Git SEARCH_CONTENT (>100 lines,
   await waitFor(reloadedSub, `() => document.body.dataset.layoutMode === 'narrow' && getComputedStyle(document.querySelector('#markdown-page')).maxWidth === '680px'`, 5000);
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -1641,7 +1645,7 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
     _meta: convMeta,
   })).result;
 
-  const bounded = createBoundedMcpCaller(server, { maxInFlight: 4 });
+  const bounded = createBoundedMcpCaller(server, { maxInFlight: HOST_MAX_CONCURRENT_TOOLS });
   const page = await browserPage(t, { width: 1280, height: 820 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
@@ -1850,7 +1854,7 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
   assert.equal(await reloadFrame.locator('#remark-count-badge').innerText(), '1', 'Switching back restores remark badge');
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -1936,7 +1940,7 @@ test('Real-host smoke regressions: no Mermaid bomb leak, no remote SVG stack tra
 
   const diagramRenderInputs: Array<{ renderType?: string; input?: string }> = [];
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onBeforeCall: (_name, args) => {
       if (args.type === 'RENDER_DIAGRAM') {
         const p = (args.payload || {}) as { renderType?: string; input?: string };
@@ -2076,7 +2080,7 @@ test('Real-host smoke regressions: no Mermaid bomb leak, no remote SVG stack tra
   await maybeScreenshot(page, 'real-host-dark-smoke.png');
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -2186,9 +2190,9 @@ test('Option A: SSRF-proof opt-in remote HTTPS image proxy, consent gate, 4-RPC 
     inFlight++;
     peakInFlight = Math.max(peakInFlight, inFlight);
     try {
-      if (inFlight > 4) {
+      if (inFlight > HOST_MAX_CONCURRENT_TOOLS) {
         concurrencyErrors++;
-        return { isError: true, content: [{ type: 'text', text: `Host concurrency limit exceeded (${inFlight} > 4)` }] };
+        return { isError: true, content: [{ type: 'text', text: `Host concurrency limit exceeded (${inFlight} > ${HOST_MAX_CONCURRENT_TOOLS})` }] };
       }
       if (args.type === 'FETCH_REMOTE_IMAGE_CHUNK') {
         const p = (args.payload && typeof args.payload === 'object' ? args.payload : {}) as Record<string, unknown>;
@@ -2270,7 +2274,7 @@ test('Option A: SSRF-proof opt-in remote HTTPS image proxy, consent gate, 4-RPC 
   await frame.locator('#remote-images-bar').waitFor({ state: 'hidden', timeout: 5000 });
   assert.equal(await frame.locator('#markdown-content .docu-remote-img-pill').count(), 0, 'Placeholder pills removed after load');
   assert.equal(concurrencyErrors, 0, '4-RPC concurrency cap must never be exceeded during 5-badge load');
-  assert.ok(peakInFlight <= 4, `peakInFlight (${peakInFlight}) exceeded 4`);
+  assert.ok(peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS, `peakInFlight (${peakInFlight}) exceeded ${CLIENT_MAX_CONCURRENT_TOOLS}`);
 
   // Capture crisp dark-mode screenshot of all 5 Shields.io badges cleanly loaded!
   await maybeScreenshot(page, 'remote-images-loaded.png');
@@ -2338,7 +2342,7 @@ test('Option A: SSRF-proof opt-in remote HTTPS image proxy, consent gate, 4-RPC 
   assert.equal(savedOff.docu_allow_remote_images, false);
 
   assert.equal(concurrencyErrors, 0);
-  assert.ok(peakInFlight <= 4);
+  assert.ok(peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -2407,7 +2411,7 @@ test('Phase 3: Client-side lazy diagram chunks (Vega-Lite, Graphviz DOT, ECharts
   const serverRenderCalls: Array<{ renderType?: string }> = [];
   const loadedChunks = new Set<string>();
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onBeforeCall: (_name, args) => {
       if (args.type === 'RENDER_DIAGRAM') {
         const p = (args.payload || {}) as { renderType?: string };
@@ -2509,7 +2513,7 @@ test('Phase 3: Client-side lazy diagram chunks (Vega-Lite, Graphviz DOT, ECharts
   assert.equal(strictCalls.includes('dot'), true, `dot WASM must fall back to server RENDER_DIAGRAM when CSP omits wasm-unsafe-eval: ${JSON.stringify(strictCalls)}`);
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -2565,7 +2569,7 @@ test('Phase 2: GitBook SUMMARY.md multi-chapter navigation, Book drawer tab, and
 
   const savedPaths: Array<{ type: string; path: string }> = [];
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onAfterCall: (_name, args, result) => {
       if (args.type === 'SAVE_EXPORT' || args.type === 'EXPORT_BOOK_PDF') {
         const p = (result as { structuredContent?: { data?: { path?: string } } })?.structuredContent?.data?.path;
@@ -2686,7 +2690,7 @@ test('Phase 2: GitBook SUMMARY.md multi-chapter navigation, Book drawer tab, and
   }
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -2730,7 +2734,7 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
   const saveExportReached = new Promise<void>(resolve => { markSaveExportReached = resolve; });
   let saveExportPaused = false;
   const bounded = createBoundedMcpCaller(server, {
-    maxInFlight: 4,
+    maxInFlight: HOST_MAX_CONCURRENT_TOOLS,
     onBeforeCall: async (_name, args) => {
       if (args.type === 'SAVE_EXPORT' && !saveExportPaused) {
         saveExportPaused = true;
@@ -2837,7 +2841,7 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
   assert.equal(copiedOpaque[0], '#opaque-heading', 'Unconfirmed opaque heading anchor must copy #slug only');
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
-  assert.ok(bounded.getStats().peakInFlight <= 4);
+  assert.ok(bounded.getStats().peakInFlight <= CLIENT_MAX_CONCURRENT_TOOLS);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -3138,4 +3142,136 @@ test('image proxy closes redirect and error responses before their bodies finish
   await assert.rejects(fetchRemoteImageChunk('https://1.1.1.1/fixture'), /HTTP 404/);
   assert.equal(calls, 2);
   for (const response of responses) assert.equal(response.destroyed, true);
+});
+
+test('Antigravity 2.39.0: forked conversation reconciles contextId via BOOT, chunks >512KiB docs, and migrates PLUGIN_DATA', { timeout: 45000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-239-compat-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  // 1. PLUGIN_DATA state resolution (0o755 parent -> 0o700 state subdir) + legacy one-time migration.
+  const fakeHome = path.join(root, 'home');
+  const legacyDir = process.platform === 'darwin'
+    ? path.join(fakeHome, 'Library', 'Application Support', 'docu-md-antigravity')
+    : path.join(fakeHome, '.local', 'state', 'docu-md-antigravity');
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(legacyDir, 'settings.json'), JSON.stringify({ selectedTheme: 'academic' }), { mode: 0o600 });
+  const pluginData = path.join(root, 'plugin-data');
+  await fs.mkdir(pluginData, { recursive: true, mode: 0o755 });
+  const workspace = path.join(root, 'repo');
+  await fs.mkdir(workspace, { recursive: true });
+
+  // Large Markdown document (> 600 KiB with multi-byte UTF-8 CJK & emoji) to exercise chunked READ_DOC & READ_LOCAL_FILE.
+  const repeatedBlock = '## 章节标题 🚀\n\n这是一段用于验证 Antigravity 2.39.0 大文档分块传输与多字节 UTF-8 拼接完整性的测试段落。\n\n';
+  const largeDocContent = '# Large 2.39.0 Doc\n\n' + repeatedBlock.repeat(4800) + '## Tail Marker End\n';
+  assert.ok(Buffer.byteLength(largeDocContent, 'utf8') > 600 * 1024);
+  const largeDocPath = path.join(workspace, 'large.md');
+  await fs.writeFile(largeDocPath, largeDocContent, 'utf8');
+  const largeSidecarText = 'sidecar-中文-🚀-'.repeat(35000);
+  assert.ok(Buffer.byteLength(largeSidecarText, 'utf8') > 600 * 1024);
+  await fs.writeFile(path.join(workspace, 'big-data.txt'), largeSidecarText, 'utf8');
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    XDG_STATE_HOME: path.join(fakeHome, '.local', 'state'),
+    PLUGIN_DATA: pluginData,
+  };
+  delete env.DOCU_MD_STATE_DIR;
+
+  const server = startMcpServer(t, env);
+  await server.send('initialize', uiInit);
+
+  const migratedState = path.join(pluginData, 'state');
+  const migratedSettings = JSON.parse(await fs.readFile(path.join(migratedState, 'settings.json'), 'utf8')) as { selectedTheme?: string };
+  assert.equal(migratedSettings.selectedTheme, 'academic', 'legacy settings.json must migrate to PLUGIN_DATA/state');
+  if (process.platform !== 'win32') {
+    const mode = (await fs.stat(migratedState)).mode & 0o777;
+    assert.equal(mode, 0o700, 'PLUGIN_DATA/state must enforce 0700 even when PLUGIN_DATA is 0755');
+  }
+
+  // 2. Chunked READ_DOC and READ_LOCAL_FILE stay below 1 MiB per RPC and reassemble byte-for-byte.
+  const parentMeta = { 'antigravity.google/conversation_id': 'conv-parent-239' };
+  const forkMeta = { 'antigravity.google/conversation_id': 'conv-fork-239' };
+  const parentPreview = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: largeDocPath, workspace_root: workspace },
+    _meta: parentMeta,
+  })).result as {
+    _meta: { 'docu-md/contextId': string };
+    structuredContent: { mode: string; doc: { id: string; name: string; uri: string } };
+  };
+  const parentContextId = parentPreview._meta['docu-md/contextId'];
+  const docId = parentPreview.structuredContent.doc.id;
+
+  // Verify per-context atomic file was written under contexts/<contextId>.json.
+  const parentContextFile = path.join(migratedState, 'contexts', `${parentContextId}.json`);
+  assert.equal(fsSync.existsSync(parentContextFile), true, 'per-context atomic JSON must exist');
+
+  const readFirst = (await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_DOC', docId, contextId: parentContextId, payload: { open: false } },
+    _meta: parentMeta,
+  })).result as { structuredContent: { data: { chunked?: boolean; data?: string; nextOffset?: number; size?: number; rev: string } } };
+  assert.equal(readFirst.structuredContent.data.chunked, true, '>512KiB doc must stream chunked');
+  assert.ok(Buffer.byteLength(JSON.stringify(readFirst), 'utf8') < 1024 * 1024, 'chunked READ_DOC must stay under 1 MiB');
+
+  const localFirst = (await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_LOCAL_FILE', docId, contextId: parentContextId, payload: { path: 'big-data.txt', binary: false } },
+    _meta: parentMeta,
+  })).result as { structuredContent: { data: { __docuChunked?: boolean; data: string; nextOffset: number; size: number; revision: string } } };
+  assert.equal(localFirst.structuredContent.data.__docuChunked, true, '>512KiB local file must stream chunked');
+  const localChunks = [localFirst.structuredContent.data.data];
+  let localOffset = localFirst.structuredContent.data.nextOffset;
+  while (localOffset < localFirst.structuredContent.data.size) {
+    const next = (await server.send('tools/call', {
+      name: 'docu_app_rpc',
+      arguments: {
+        type: 'READ_LOCAL_FILE',
+        docId,
+        contextId: parentContextId,
+        payload: { path: 'big-data.txt', binary: false, offset: localOffset, revision: localFirst.structuredContent.data.revision },
+      },
+      _meta: parentMeta,
+    })).result as { structuredContent: { data: { data: string; nextOffset: number } } };
+    assert.ok(Buffer.byteLength(JSON.stringify(next), 'utf8') < 1024 * 1024);
+    localChunks.push(next.structuredContent.data.data);
+    localOffset = next.structuredContent.data.nextOffset;
+  }
+  assert.equal(Buffer.from(localChunks.join(''), 'base64').toString('utf8'), largeSidecarText);
+
+  // 3. Replaying parent docu_preview into a forked conversation reconciles viewContextId on BOOT without 409!
+  const resource = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  };
+  const page = await browserPage(t);
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  const rpcErrors: string[] = [];
+  let maxRpcBytes = 0;
+
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: Record<string, unknown>) => {
+    const res = (await server.send('tools/call', {
+      name,
+      arguments: args,
+      _meta: forkMeta, // Host now sends the FORKED conversation_id!
+    })).result as { isError?: boolean; content?: Array<{ text?: string }> };
+    maxRpcBytes = Math.max(maxRpcBytes, Buffer.byteLength(JSON.stringify(res), 'utf8'));
+    if (res.isError) rpcErrors.push(`${String(args.type)}: ${res.content?.[0]?.text || 'error'}`);
+    return res;
+  });
+
+  // Mount with the historical parent toolResult (carrying parentContextId).
+  await mountApp(page, resource.contents[0].text, { toolResult: parentPreview });
+  const frame = page.frameLocator('#app');
+  await frame.getByRole('heading', { name: 'Large 2.39.0 Doc', exact: true }).waitFor({ timeout: 25000 });
+  await frame.getByRole('heading', { name: 'Tail Marker End', exact: true }).waitFor({ timeout: 15000 });
+
+  // Open Remark Mode in the forked conversation -> GET_REMARKS must NOT 409!
+  await frame.locator('#remark').click();
+  await frame.locator('#remark-sidebar').waitFor({ state: 'visible', timeout: 10000 });
+  assert.deepEqual(rpcErrors, [], 'Forked conversation must reconcile contextId on BOOT and avoid 409 remark errors');
+  assert.ok(maxRpcBytes < 1024 * 1024, `Every chunked RPC response must stay under 1 MiB (got ${maxRpcBytes})`);
+  assert.deepEqual(pageErrors, []);
+  await page.close();
 });

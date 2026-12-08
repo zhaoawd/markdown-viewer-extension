@@ -1,6 +1,6 @@
 # docu.md for Antigravity
 
-Publication-grade preview, annotation, and export for Markdown, diagrams, Slidev decks, OpenAPI specs, and GitBook projects in Antigravity's auxiliary pane, global view, and custom file viewer — on both desktop and mobile remote clients with zero `127.0.0.1` loopback server in the preview path. Native Artifact review and approval (`RequestFeedback: true`) remain preserved in Antigravity's file view.
+Publication-grade preview, annotation, and export for Markdown, diagrams, Slidev decks, OpenAPI specs, and GitBook projects in Antigravity's auxiliary pane, global view (under the collapsible **Plugins** section in Antigravity 2.39.0+), and custom file viewer — on both desktop and mobile remote clients with zero `127.0.0.1` loopback server in the preview path. Native Artifact review and approval (`RequestFeedback: true`) remain preserved in Antigravity's file view.
 
 ## Build & Install
 
@@ -28,14 +28,14 @@ To distribute, run `npm run build:antigravity -- --pack` and unpack the archive 
 - **Remark Mode Agent Closed Loop:**
   - Each view saves changes by remark ID. Concurrent edits to different remarks are merged. If two views edit the same remark, the second view shows a conflict and keeps its draft available to copy before reloading.
   - Annotate rendered blocks with color highlights and notes using unified **1-based** line numbers (`L5` / `#L5-L5`), automatic anchor relocation on shifted edits, and stale-anchor protection on rewritten text.
-  - Remarks persist atomically per document (`remarks/doc-<sha256>.json`) with per-session isolation for conversation artifacts (`remarks/ctx-<contextId>/<sha256>.json`), and can be sent directly via **Attach to Next Message** (`updateModelContext`) or **Send Review to Agent** (`sendMessage`).
+  - Remarks persist atomically per document (`remarks/doc-<sha256>.json`) with per-session isolation for conversation artifacts (`remarks/ctx-<contextId>/<sha256>.json`), and can be sent directly via **Attach to Next Message** (`updateModelContext` with labeled context pills), **Send Review to Agent** (`sendMessage`), or **Send to New Chat** (`com.google.antigravity/message` with `target: "new"`).
 - **GitBook `SUMMARY.md` Navigation & Whole-Book Export:**
   - Automatically discovers enclosing `SUMMARY.md` books within workspace/artifact boundaries, revealing the **Book** drawer tab, Prev/Next chapter footer, and whole-book **DOCX**, **EPUB**, and **PDF** export saved beside `SUMMARY.md`.
 - **SSRF-Proof Opt-In Remote HTTPS Images:**
   - Offline by default under strict CSP with clean blocked-image placeholders and a non-blocking `#remote-images-bar` (`[Load for this doc]` / `[Always allow]`, plus a persistent toggle in the overflow menu).
   - Server-side `FETCH_REMOTE_IMAGE_CHUNK` enforces consent, HTTPS port 443 only, DNS resolution with all-public-IP validation & IP pinning (blocking private, loopback, link-local/cloud metadata, IPv4-mapped IPv6, and internal hostnames across redirects), strict image MIME allowlist, 5 MiB cap, and bounded LRU caching.
-- **Mobile-Safe Lazy Chunks & 4-RPC Concurrency Ceiling:**
-  - Keeps `app.html` well under Antigravity's 1.5 MiB mobile proxy limit by streaming compressed static chunks on demand (`mermaid.min.js`, `chunk-vega.js`, `chunk-dot.js`, `chunk-echarts.js`, `chunk-book.js`, `chunk-openapi.js`, `chunk-slidev.js`, `chunk-docx.js`, `chunk-epub.js`) through a shared 4-slot concurrency gate (reserving 3 foreground slots and 1 background watch slot).
+- **Mobile-Safe Lazy Chunks & 16-RPC Concurrency Ceiling:**
+  - Keeps `app.html` well under Antigravity's 1.5 MiB mobile proxy limit by streaming compressed static chunks on demand (`mermaid.min.js`, `chunk-vega.js`, `chunk-dot.js`, `chunk-echarts.js`, `chunk-book.js`, `chunk-openapi.js`, `chunk-slidev.js`, `chunk-docx.js`, `chunk-epub.js`) and chunking large documents (> 512 KiB) through a shared 16-slot concurrency gate (reserving 15 foreground slots and 1 background watch slot, well within Antigravity 2.39.0's 24 in-flight cap).
   - Mermaid, Vega/Vega-Lite, Graphviz DOT, and ECharts render directly in the webview with zero server Chromium cold start.
 
 ## Exports
@@ -45,6 +45,6 @@ To distribute, run `npm run build:antigravity -- --pack` and unpack the archive 
 
 ## State Directory & Tests
 
-Settings, workspaces, watched folders, contexts, per-session agent activity, per-document/per-session remarks, the last 20 documents, and the render cache live under `docu-md-antigravity` in `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows, or `$XDG_STATE_HOME` (default `~/.local/state`) on Linux. Set `DOCU_MD_STATE_DIR` to an absolute directory (mode `0700` on macOS/Linux) to isolate state.
+Settings, workspaces, watched folders, contexts, per-session agent activity, per-document/per-session remarks, the last 20 documents, and the render cache live under `${PLUGIN_DATA}/state` on Antigravity 2.39.0+ (automatically migrating existing state from `docu-md-antigravity` in `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows, or `$XDG_STATE_HOME` / `~/.local/state` on Linux). Set `DOCU_MD_STATE_DIR` to an absolute directory (mode `0700` on macOS/Linux) to override and isolate state.
 
-Run `npm run test:e2e:antigravity` after building. The suite uses an isolated temporary state directory, enforces the 4-RPC host concurrency limit, and requires Playwright with Chrome plus `unzip` and `pdftotext` (Poppler) for export verification.
+Run `npm run test:e2e:antigravity` after building. The suite uses an isolated temporary state directory, validates the 24-RPC host concurrency ceiling, and requires Playwright with Chrome plus `unzip` and `pdftotext` (Poppler) for export verification.
